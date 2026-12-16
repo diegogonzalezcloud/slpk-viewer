@@ -116,17 +116,35 @@ class Decoder {
   dispose() { this.workers.forEach(w => w.terminate()); this.jobs.clear(); }
 }
 
+/** Shared by every open model: one renderer, one group of workers and one memory limit. */
+const engine = { models: new Set(), bytes: 0, loading: 0, count: 0, budget: (navigator.deviceMemory && navigator.deviceMemory < 8 ? 300 : 800) * MB, pick: null };
+function startEngine(map, gl) {
+  if (engine.renderer) return;
+  engine.renderer = new THREE.WebGLRenderer({ canvas: map.getCanvas(), context: gl, antialias: true });
+  engine.renderer.autoClear = false;
+  engine.pickTarget = new THREE.WebGLRenderTarget(1, 1);
+  engine.pickMaterial = new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: PICK_VERT, fragmentShader: PICK_FRAG, uniforms: { uBase: { value: 0 } }, side: THREE.DoubleSide, blending: THREE.NoBlending });
+}
+export const graphicsMemory = () => engine.bytes;
+
+/** Nearest object of any of the visible models under a screen point (CSS pixels): { model, layer, node, index } or null. */
+export function pickModels(map, point) {
+  engine.pick?.resolve(null); engine.pick = null;
+  const waiting = new Set([...engine.models].filter(m => m.enabled && m.map));
+  if (!waiting.size) return Promise.resolve(null);
+  return new Promise(resolve => { engine.pick = { point, waiting, resolve, base: 1, parts: [] }; map.triggerRepaint(); });
+}
+
 export class ModelLayer {
-  id = 'slpk-model'; type = 'custom'; renderingMode = '3d';
+  type = 'custom'; renderingMode = '3d'; enabled = true;
 
   /** layers: [{ layer: I3sLayer, crs }] */
   constructor(layers, root, { workerUrl, onFootprint, onStats, onError } = {}) {
     Object.assign(this, { root, onFootprint, onStats, onError });
-    this.offset = 0; this.budget = (navigator.deviceMemory && navigator.deviceMemory < 8 ? 300 : 800) * MB;
-    this.loading = 0; this.bytes = 0; this.frame = 0; this.errors = 0; this.selected = null; this.loaded = new Set();
+    this.id = 'slpk' + ++engine.count; this.offset = 0; this.bytes = 0; this.own = 0; this.frame = 0; this.errors = 0; this.selected = null; this.loaded = new Set();
     this.scene = new THREE.Scene(); this.camera = new THREE.Camera(); this.layers = [];
     this.#place(layers);
-    this.decoder = new Decoder(workerUrl || new URL('../worker/decode.js', import.meta.url));
+    engine.decoder ??= new Decoder(workerUrl || new URL('../worker/decode.js', import.meta.url));
   }
 
   #place(layers) {
@@ -165,21 +183,19 @@ export class ModelLayer {
   }
 
   onAdd(map, gl) {
-    this.map = map;
-    this.renderer = new THREE.WebGLRenderer({ canvas: map.getCanvas(), context: gl, antialias: true });
-    this.renderer.autoClear = false;
-    this.pickTarget = new THREE.WebGLRenderTarget(1, 1);
-    this.pickMaterial = new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: PICK_VERT, fragmentShader: PICK_FRAG, uniforms: { uBase: { value: 0 } }, side: THREE.DoubleSide, blending: THREE.NoBlending });
+    this.map = map; startEngine(map, gl); engine.models.add(this);
   }
   onRemove() { this.dispose(); }
   dispose() {
-    this.disposed = true; this.decoder.dispose(); this.pickRequest?.resolve(null);
+    this.disposed = true; engine.models.delete(this); this.#leavePick();
     for (const n of [...this.loaded]) this.#unload(n);
-    this.pickTarget?.dispose(); this.pickMaterial?.dispose();
   }
 
   /** Vertical shift in metres applied to the model (view only, the file is not changed). */
   setOffset(m) { this.offset = m; this.repaint(); }
+  /** Turns the whole model on or off. */
+  setEnabled(on) { this.enabled = on; if (!on) this.#leavePick(); this.repaint(); }
+  #leavePick() { if (engine.pick?.waiting.has(this)) { engine.pick.resolve(null); engine.pick = null; } }
   repaint() { if (!this.disposed) this.map?.triggerRepaint(); }
 
   /** Node sphere in local coordinates. */
@@ -191,7 +207,7 @@ export class ModelLayer {
   }
 
   render(gl, matrix) {
-    if (this.disposed) return;
+    if (this.disposed || !this.enabled) return;
     // MapLibre's matrix is relative to the relief height at the map centre
     const s = 1 / EARTH, ground = this.map.getTerrain() ? this.map.transform.elevation : 0;
     const m = new THREE.Matrix4().fromArray(matrix)
@@ -199,10 +215,11 @@ export class ModelLayer {
       .multiply(new THREE.Matrix4().makeScale(s, -s, s));
     this.camera.projectionMatrix.copy(m);
     this.#select(m);
-    this.renderer.resetState();
-    if (this.pickRequest) this.#pick();
-    this.renderer.render(this.scene, this.camera);
-    this.renderer.resetState();
+    const { renderer } = engine;
+    renderer.resetState();
+    if (engine.pick?.waiting.has(this)) this.#pick();
+    renderer.render(this.scene, this.camera);
+    renderer.resetState();
   }
 
   // ---- level of detail ----
@@ -245,13 +262,13 @@ export class ModelLayer {
     for (const l of this.layers) if (l.visible) visit(l, l.layer.rootId);
 
     for (const n of this.loaded) n.mesh.visible = false;
-    for (const n of chosen) { n.mesh.visible = true; n.used = this.frame; }
+    for (const n of chosen) { n.mesh.visible = true; n.used = this.frame; n.time = performance.now(); }
     wanted.sort((a, b) => b.px - a.px);
     this.shown = chosen;
     this.#trim();
-    this.limited = wanted.length > 0 && this.bytes > this.budget; // everything in view does not fit: the largest parts stay
-    if (!this.limited) for (const { l, n } of wanted) { if (this.loading >= MAX_LOADS) break; if (!n.state) this.#load(l, n); }
-    const busy = waiting + (this.limited ? this.loading : wanted.length);
+    this.limited = wanted.length > 0 && engine.bytes > engine.budget; // everything in view does not fit: the largest parts stay
+    if (!this.limited) for (const { l, n } of wanted) { if (engine.loading >= MAX_LOADS) break; if (!n.state) this.#load(l, n); }
+    const busy = waiting + (this.limited ? this.own : wanted.length);
     if (busy !== this.busy || chosen.length !== this.shownCount || this.statsDirty) { this.busy = busy; this.shownCount = chosen.length; this.statsDirty = false; this.onStats?.(this.stats()); }
   }
 
@@ -262,11 +279,11 @@ export class ModelLayer {
   }
 
   async #load(l, n) {
-    n.state = 'loading'; this.loading++;
+    n.state = 'loading'; engine.loading++; this.own++;
     try {
       const textured = !!n.material.textures?.length, g = await l.layer.geometry(n);
       const [d, bitmap] = await Promise.all([
-        this.decoder.run({ buffer: g.buffer, attributes: g.attributes, offset: g.offset, headerTypes: g.headerTypes, center: n.center, localCenter: n.local, origin: this.origin, k: this.k, unit: l.unit,
+        engine.decoder.run({ buffer: g.buffer, attributes: g.attributes, offset: g.offset, headerTypes: g.headerTypes, center: n.center, localCenter: n.local, origin: this.origin, k: this.k, unit: l.unit,
           crs: { kind: l.crs.kind, def: l.crs.def }, textured, useNormals: l.normals, useColors: l.layer.useColors, grid: n.drawnInFootprint ? null : this.footprint.grid }),
         textured ? l.layer.texture(n).catch(() => null) : null,
       ]);
@@ -276,7 +293,7 @@ export class ModelLayer {
     } catch (e) {
       if (this.disposed) return;
       n.state = 'error'; this.errors++; this.onError?.(e);
-    } finally { this.loading--; this.statsDirty = true; this.repaint(); }
+    } finally { engine.loading--; this.own--; this.statsDirty = true; for (const m of engine.models) m.repaint(); }
   }
 
   #build(l, n, d, bitmap) {
@@ -300,46 +317,47 @@ export class ModelLayer {
       uniforms: { uColor: { value: new THREE.Vector4(c[0] * tint[0], c[1] * tint[1], c[2] * tint[2], blend ? c[3] ?? 1 : 1) }, uCutoff: { value: n.material.cutoff || 0 }, uMap: { value: map }, uSelected: { value: -2 } } });
     const mesh = new THREE.Mesh(g, material);
     mesh.position.set(...n.local); mesh.frustumCulled = false; mesh.visible = false;
-    mesh.onBeforeRender = (_r, _s, _c, _g, mat) => { if (mat === this.pickMaterial) { mat.uniforms.uBase.value = mesh.userData.base; mat.uniformsNeedUpdate = true; } };
-    Object.assign(n, { mesh, map, bytes, vertices: d.vertexCount, features: d.featureCount || 1, owner: l, state: 'ready', used: this.frame });
-    this.scene.add(mesh); this.loaded.add(n); this.bytes += bytes;
+    mesh.onBeforeRender = (_r, _s, _c, _g, mat) => { if (mat === engine.pickMaterial) { mat.uniforms.uBase.value = mesh.userData.base; mat.uniformsNeedUpdate = true; } };
+    Object.assign(n, { mesh, map, bytes, vertices: d.vertexCount, features: d.featureCount || 1, owner: l, state: 'ready', used: this.frame, time: performance.now() });
+    this.scene.add(mesh); this.loaded.add(n); this.bytes += bytes; engine.bytes += bytes;
     if (this.selected?.node === n) material.uniforms.uSelected.value = this.selected.index;
   }
 
   #unload(n) {
     this.scene.remove(n.mesh); n.mesh.geometry.dispose(); n.mesh.material.dispose(); n.map?.dispose();
-    this.bytes -= n.bytes; this.loaded.delete(n); n.mesh = n.map = null; n.state = undefined;
+    this.bytes -= n.bytes; engine.bytes -= n.bytes; this.loaded.delete(n); n.mesh = n.map = null; n.state = undefined;
   }
-  /** Over the memory limit, frees the nodes that have not been used for longest. */
+  /** Over the memory limit, frees the nodes of any model that have not been used for longest. */
   #trim() {
-    if (this.bytes <= this.budget) return;
-    for (const n of [...this.loaded].filter(n => n.used < this.frame - 2).sort((a, b) => a.used - b.used)) {
-      if (this.bytes <= this.budget * 0.85) break;
-      this.#unload(n);
+    if (engine.bytes <= engine.budget) return;
+    const idle = [...engine.models].flatMap(m => [...m.loaded].filter(n => !m.enabled || n.used < m.frame - 2).map(n => ({ m, n })));
+    for (const { m, n } of idle.sort((a, b) => a.n.time - b.n.time)) {
+      if (engine.bytes <= engine.budget * 0.85) break;
+      m.#unload(n);
     }
   }
 
   // ---- picking ----
-  /** Object under a screen point (CSS pixels): { layer, node, index } or null. */
-  pick(point) { return new Promise(resolve => { this.pickRequest?.resolve(null); this.pickRequest = { point, resolve }; this.repaint(); }); }
-
-  #pick() { // draws one pixel with the object numbers as colours
-    const { point, resolve } = this.pickRequest; this.pickRequest = null;
+  /** Draws one pixel with the object numbers as colours. Every model draws on the same pixel, so the nearest one wins. */
+  #pick() {
+    const request = engine.pick, { point, waiting } = request, first = !request.parts.length;
     const c = this.map.getCanvas(), w = c.clientWidth, h = c.clientHeight, old = this.camera.projectionMatrix.clone();
     const x = 2 * (point.x + 0.5) / w - 1, y = 1 - 2 * (point.y + 0.5) / h;
     this.camera.projectionMatrix.premultiply(new THREE.Matrix4().makeTranslation(-x, -y, 0)).premultiply(new THREE.Matrix4().makeScale(w, h, 1));
-    let base = 1;
-    for (const n of this.shown) { n.mesh.userData.base = base; base += n.features; }
-    const { renderer } = this, rgba = new Uint8Array(4);
-    this.scene.overrideMaterial = this.pickMaterial;
-    renderer.setRenderTarget(this.pickTarget); renderer.setClearColor(0, 0); renderer.clear();
+    for (const n of this.shown) { n.mesh.userData.base = request.base; request.base += n.features; request.parts.push({ model: this, node: n }); }
+    const { renderer } = engine, rgba = new Uint8Array(4);
+    this.scene.overrideMaterial = engine.pickMaterial;
+    renderer.setRenderTarget(engine.pickTarget); renderer.setClearColor(0, 0); if (first) renderer.clear();
     renderer.render(this.scene, this.camera);
-    renderer.readRenderTargetPixels(this.pickTarget, 0, 0, 1, 1, rgba);
+    waiting.delete(this);
+    if (!waiting.size) renderer.readRenderTargetPixels(engine.pickTarget, 0, 0, 1, 1, rgba);
     renderer.setRenderTarget(null); renderer.resetState();
     this.scene.overrideMaterial = null; this.camera.projectionMatrix.copy(old);
+    if (waiting.size) return; // the last model gives the answer
+    engine.pick = null;
     const id = (rgba[0] | rgba[1] << 8 | rgba[2] << 16 | rgba[3] << 24) >>> 0;
-    const node = id ? this.shown.find(n => id >= n.mesh.userData.base && id < n.mesh.userData.base + n.features) : null;
-    resolve(node ? { layer: node.owner.layer, node, index: id - node.mesh.userData.base } : null);
+    const hit = id ? request.parts.find(({ node: n }) => id >= n.mesh.userData.base && id < n.mesh.userData.base + n.features) : null;
+    request.resolve(hit ? { model: hit.model, layer: hit.node.owner.layer, node: hit.node, index: id - hit.node.mesh.userData.base } : null);
   }
 
   select(hit) {

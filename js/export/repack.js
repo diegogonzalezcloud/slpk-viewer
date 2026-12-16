@@ -7,7 +7,7 @@ const LAYER_KEYS = ['id', 'version', 'name', 'alias', 'layerType', 'spatialRefer
 const SUBLAYER_KEYS = ['id', 'name', 'alias', 'layerType', 'visibility'];
 const NODE_KEYS = ['id', 'level', 'mbs', 'obb', 'lodSelection', 'children', 'geometryData', 'textureData', 'attributeData'];
 const pick = (o, keys) => Object.fromEntries(keys.filter(k => o[k] !== undefined).map(k => [k, o[k]]));
-const gzip = async data => new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+export const gzip = async data => new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
 const BYTES = { UInt8: 1, Int8: 1, UInt16: 2, Int16: 2, UInt32: 4, Int32: 4, Float32: 4, Float64: 8, UInt64: 8, Int64: 8 };
 
 /**

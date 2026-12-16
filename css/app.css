@@ -97,3 +97,27 @@ select, input { font: inherit; color: inherit; border: 1px solid var(--line); bo
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin: 12px 0 0; }
 .status.ok { color: var(--ok); } .status.bad { color: var(--bad); }
 .sample { margin-top: 8px; font-size: 13px; }
+
+/* layers */
+.errors p { margin: 6px 0 0; font-size: 13px; line-height: 1.4; color: var(--bad); overflow-wrap: anywhere; }
+.layers { list-style: none; margin: 10px 0 0; padding: 0; background: #fff; border: 1px solid var(--line); }
+.layer { padding: 5px 8px 7px; } .layer + .layer { border-top: 1px solid var(--line); }
+.layer-head { display: flex; align-items: center; gap: 4px; }
+.layer-head .check, .layer-name { flex: 1; min-width: 0; font-weight: 600; font-size: 13px; }
+.layer-head .check span, .layer-name { overflow-wrap: anywhere; }
+.layer.off .check span { color: var(--muted); font-weight: 400; }
+.layer-info { color: var(--muted); font-size: 12px; padding-left: 20px; line-height: 1.4; }
+.sublayers { padding-left: 20px; max-height: 180px; overflow-y: auto; }
+.sublayers .check { font-weight: 400; padding: 2px 0; }
+.icon.small { font-size: 17px; width: 24px; height: 24px; flex: none; padding: 0; } .icon:hover { color: var(--blue-dark); }
+.swatch { width: 22px; height: 18px; padding: 0; flex: none; cursor: pointer; }
+.ask-crs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; } .ask-crs .hint { width: 100%; margin: 2px 0; } .ask-crs input { width: 90px; } .ask-crs .btn { padding: 5px 12px; }
+#liftLayerRow { margin-bottom: 10px; }
+.details h2 { margin-bottom: 2px; }
+.others { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; font-size: 13px; text-align: left; } .others button { text-align: left; overflow-wrap: anywhere; } .details h3 + .others { margin-bottom: 12px; } .attrs ~ h3 { margin-top: 18px; }
+.dialog .fields h4 { margin: 8px 0 2px; font-size: 13px; } .dialog .fields h4:first-child { margin-top: 2px; } .dialog .group { padding-left: 20px; } .dialog .group.off { display: none; }
+.layer-group { margin-top: 10px; background: #fff; border: 1px solid var(--line); }
+.layer-group summary { display: flex; align-items: center; gap: 6px; padding: 7px 8px; font-weight: 600; font-size: 13px; cursor: pointer; background: #f3f5f6; }
+.layer-group summary::-webkit-details-marker { display: none; }
+.layer-group summary::after { content: '▸'; margin-left: auto; color: var(--muted); } .layer-group[open] summary::after { content: '▾'; }
+.layer-group .layers { margin: 0; border: 0; border-top: 1px solid var(--line); }

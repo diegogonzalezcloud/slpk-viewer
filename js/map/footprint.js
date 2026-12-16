@@ -29,6 +29,9 @@ export class Footprint {
     return morph(morph(m, w, h, 1), w, h, 0); // close gaps of one cell
   }
 
+  /** Covered area in m2 (approximate). */
+  size() { let n = 0; for (const z of this.low) if (z < Infinity) n++; return n * (this.grid.cell / this.k) ** 2; }
+
   /** { area: GeoJSON polygon, covers(mercX, mercY) } */
   snapshot() {
     const mask = this.#mask(), { x0, y0, cell, w, h } = this.grid, [ox, oy] = this.origin;

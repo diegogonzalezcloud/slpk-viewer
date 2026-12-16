@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-PlJf2UI6v6TEodchhzfNw+gs/QSOVQzP6WLA9H2Opoc='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' data: blob: https:; worker-src 'self' blob:; font-src 'self'; base-uri 'none'; form-action 'none'">
-<meta name="description" content="View Esri SLPK scene layers on a map in your browser, and export them to a web page.">
+<meta name="description" content="View Esri SLPK scene layers and shapefiles on a map in your browser, and export them to a web page.">
 <title>SLPK Viewer</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css">
@@ -21,12 +21,13 @@
 <main class="layout">
   <aside class="sidebar">
     <section class="step">
-      <h2 data-t="model"></h2>
-      <label class="drop" id="drop"><input type="file" id="file" accept=".slpk" class="visually-hidden"><span data-t="drop"></span></label>
+      <h2 data-t="layers"></h2>
+      <label class="drop" id="drop"><input type="file" id="file" accept=".slpk,.zip,.shp,.dbf,.prj,.cpg,.shx" multiple class="visually-hidden"><span data-t="drop"></span></label>
       <button type="button" class="linkbtn sample" id="sample" data-t="sample"></button>
       <div class="status" id="status" role="status"></div>
+      <div class="errors" id="errors" role="alert"></div>
+      <div class="hidden" id="layerList"></div>
       <dl class="facts hidden" id="facts"></dl>
-      <div id="sublayers" class="hidden"><h3 data-t="sublayers"></h3><div class="fields" id="sublayerList"></div></div>
       <button class="btn ghost wide hidden" id="fit" data-t="fit"></button>
       <button class="btn wide hidden" id="export" data-t="export"></button>
     </section>
@@ -38,8 +39,9 @@
       <label class="stack"><span data-t="hide"></span><select id="hide" class="full">
         <option value="none" data-t="hideNone"></option><option value="2d" data-t="hide2d"></option><option value="3d" data-t="hide3d"></option><option value="both" data-t="hideBoth"></option></select></label>
     </section>
-    <section class="step">
+    <section class="step hidden" id="height">
       <h2 data-t="height"></h2>
+      <label class="stack hidden" id="liftLayerRow"><span data-t="liftLayer"></span><select id="liftLayer"></select></label>
       <p class="hint" id="heightInfo"></p>
       <label class="stack" for="liftValue"><span data-t="adjust"></span></label>
       <div class="row"><input type="range" id="lift" min="-50" max="50" step="0.5" value="0" aria-hidden="true" tabindex="-1"><input type="number" id="liftValue" step="0.5" value="0"></div>
@@ -47,7 +49,7 @@
   </aside>
   <div class="stage"><div id="map"></div><div class="empty" id="empty" data-t="empty">…</div></div>
   <aside class="details hidden" id="details">
-    <div class="details-head"><h2 id="detailsTitle"></h2><button class="icon" id="detailsClose" aria-label="Close">×</button></div>
+    <div class="details-head"><div><h2 id="detailsTitle"></h2><p class="hint" id="detailsLayer"></p></div><button class="icon" id="detailsClose" aria-label="Close">×</button></div>
     <div id="detailsBody"></div>
   </aside>
 </main>

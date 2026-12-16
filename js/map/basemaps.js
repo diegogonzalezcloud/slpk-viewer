@@ -10,6 +10,9 @@ const PALETTE = {
   light: { bg: '#eef0f2', water: '#b4cfe4', landcover: '#e5e8e9', landuse: '#e8eaeb', park: '#d6e8d4', roadMinor: '#ffffff', roadCasing: '#d0d4d8', roadMajor: '#fbfbfb', building: '#d7dce0', extrude: '#c3cad0', label: '#4a545c', place: '#2c3338', halo: '#ffffff', boundary: '#9aa3ab' },
 };
 
+/** Where other layers go: shapefiles under BEFORE_2D, models under BEFORE_3D. */
+export const BEFORE_2D = 'buildings-3d', BEFORE_3D = 'models-end';
+
 /** Options of the "2D map" selector. */
 export const BASES = ['osm', 'light', 'dark', 'satellite', 'topo', 'none'];
 const EXTRUDE = { osm: '#d8d4cc', light: PALETTE.light.extrude, dark: PALETTE.dark.extrude, satellite: '#d0d0d0', topo: '#d8d4cc', none: '#cfd5da' };
@@ -46,7 +49,8 @@ const EMPTY = { type: 'FeatureCollection', features: [] };
 export function buildStyle() {
   const hidden = { visibility: 'none' };
   return {
-    version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+    version: 8, transition: { duration: 0, delay: 0 }, // over the relief, MapLibre would keep the half-changed colours
+    glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: {
       osm: raster('https://tile.openstreetmap.org/{z}/{x}/{y}.png', OSM),
       satellite: raster(esri('World_Imagery'), 'Imagery: Esri, Maxar, Earthstar Geographics'),
@@ -68,6 +72,7 @@ export function buildStyle() {
           'fill-extrusion-height': ['coalesce', ['get', 'render_height'], ['get', 'height'], 6],
           'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], ['get', 'min_height'], 0],
         } },
+      { id: 'models-end', type: 'background', layout: hidden },
     ],
   };
 }

@@ -1,17 +1,22 @@
-// main.js · user interface: opens the SLPK, controls the base map and shows the data of the clicked object.
-import { BlobSource, SlpkArchive, openUrl } from './slpk/archive.js';
+// main.js · user interface: opens the files as layers, controls the base map and finds the clicked object.
+import { BlobSource, SlpkArchive, inflate, isGzip, openUrl } from './slpk/archive.js';
 import { openLayers } from './slpk/layer.js';
 import { resolveCrs } from './geo.js';
-import { BASES, buildStyle, setBase, setBuildings, setHidden, setTerrain } from './map/basemaps.js';
+import { fromZip, sortFiles } from './files.js';
+import { fromGeoJson, readShapefile } from './shp/shapefile.js';
+import { BASES, BEFORE_3D, buildStyle, setBase, setBuildings, setHidden, setTerrain } from './map/basemaps.js';
 import { refreshBuildings, registerBuildings } from './map/building-tiles.js';
-import { ModelLayer } from './map/model-layer.js';
+import { ModelLayer, graphicsMemory, pickModels } from './map/model-layer.js';
+import { COLORS, ShapeLayer, shapesAt } from './map/shape-layer.js';
 import { readEmbedded, setupExport } from './export/exporter.js';
+import { refreshDetails, showDetails, titleOf } from './details.js';
 import { getLang, setLang, t } from './i18n.js';
 import { VERSION } from './version.js';
 
 const $ = id => document.getElementById(id);
-const PREFS = 'slpk-viewer-prefs';
-/** Only in exported pages: { title, settings, view, src }. */
+const el = (tag, className, text) => { const e = document.createElement(tag); if (className) e.className = className; if (text !== undefined) e.textContent = text; return e; };
+const PREFS = 'slpk-viewer-prefs', SAME_PLACE = 100; // metres, see updateHeight()
+/** Only in exported pages: { title, settings, camera, layers }. */
 const page = JSON.parse($('viewer-config')?.textContent || 'null');
 const local = location.protocol === 'file:';
 const bases = local ? BASES.filter(b => b !== 'osm') : BASES; // OpenStreetMap does not serve its tiles to local files
@@ -23,13 +28,18 @@ const save = () => { if (!page) try { localStorage.setItem(PREFS, JSON.stringify
 const num = n => Math.round(n).toLocaleString(getLang());
 const size = b => b > 2 ** 30 ? (b / 2 ** 30).toFixed(1) + ' GB' : (b / 2 ** 20).toFixed(1) + ' MB';
 
-let map, model = null, current = null, footprint = null, ground = null, lift = 0, openSeq = 0, hit = null, heightKey = 'heightFlat', heightShift = 0, reliefShift = null, samples = [];
+/** Open layers, in order. Common: { kind, name, visible, info, bounds }.
+ *  'slpk': { model, archive, root, errors, footprint, ground, area, samples, natural, shift, lift }
+ *  'shp': { shape, data }.  'crs': a shapefile waiting for the user to say its coordinate system: { read }. */
+const layers = [];
+const slpks = () => layers.filter(l => l.kind === 'slpk'), shapes = () => layers.filter(l => l.kind === 'shp');
+let map, colorCount = 0;
 
 // ---- map ----
 function startMap() {
   registerBuildings();
   try { map = new maplibregl.Map({ container: 'map', style: buildStyle(), center: [-3.7, 40.4], zoom: 4, maxPitch: 80, maxZoom: 23, antialias: true, attributionControl: { compact: false } }); }
-  catch { setStatus('bad', t('noWebgl')); return Promise.reject(new Error('WebGL')); }
+  catch { addError('', t('noWebgl')); return Promise.reject(new Error('WebGL')); }
   map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
   const scale = new maplibregl.ScaleControl();
   map.addControl(scale, 'bottom-left');
@@ -39,227 +49,344 @@ function startMap() {
     updateHeight(); refreshBuildings(map);
     if (/NaN/.test(document.querySelector('.maplibregl-ctrl-scale').textContent)) scale._onMove(); // measured before the relief was ready
   });
-  return new Promise(r => map.once('style.load', () => { applyBase(); r(); }));
-}
-function applyBase() {
-  setBase(map, prefs.base); setBuildings(map, prefs.buildings); setTerrain(map, prefs.terrain);
-  setHidden(map, prefs.hide, footprint); updateHeight();
+  return new Promise(r => map.once('style.load', () => { setBase(map, prefs.base); setBuildings(map, prefs.buildings); applyTerrain(); map.on('zoomend', applyTerrain); updateHidden(); r(); }));
 }
 
-/** Places the model on what is drawn: the relief, or the flat map. The relief is approximate (in cities it includes
- *  part of the buildings), so the whole footprint is compared with it instead of trusting the elevations. */
+/** The relief is not used on maps of whole countries: it cannot be seen there, and MapLibre hides points behind it. */
+function applyTerrain() {
+  const on = prefs.terrain && map.getZoom() > 5;
+  if (on !== !!map.getTerrain()) { setTerrain(map, on); updateHeight(); }
+}
+
+/** The base map is hidden under all the visible models together. */
+function updateHidden() {
+  const list = slpks().filter(l => l.visible && l.footprint).map(l => l.footprint);
+  setHidden(map, prefs.hide, list.length ? { area: { type: 'MultiPolygon', coordinates: list.flatMap(f => f.area.coordinates) }, covers: (x, y) => list.some(f => f.covers(x, y)) } : null);
+}
+
+const overlap = (a, b) => a[0][0] <= b[1][0] && b[0][0] <= a[1][0] && a[0][1] <= b[1][1] && b[0][1] <= a[1][1];
+
+/** Places the models on what is drawn: the relief, or the flat map. The relief is approximate (in cities it includes part
+ *  of the buildings), so the whole footprint is compared with it instead of trusting the elevations.
+ *  Models in the same place move together, following the largest one, so that they keep their relative heights. The
+ *  exception is when their elevations are so different that they cannot have the same origin. */
 function updateHeight() {
-  if (!model || ground === null) return;
-  let shift = -ground; heightKey = 'heightFlat';
-  if (map.getTerrain()) {
-    if (!map.isSourceLoaded('terrain')) return; // until then MapLibre reports a height of 0
+  const list = slpks().filter(l => l.ground !== null), relief = !!map?.getTerrain();
+  if (!list.length) return;
+  const complete = relief && map.isSourceLoaded('terrain');
+  for (const l of list) {
+    if (!relief) { l.natural = -l.ground; continue; }
     const base = map.transform.elevation, diffs = [];
-    for (const p of samples) { const e = map.queryTerrainElevation(p.lngLat); if (e !== null) diffs.push(e + base - p.low); }
-    if (!diffs.length) return;
-    diffs.sort((a, b) => a - b);
-    shift = diffs[Math.floor((diffs.length - 1) * 0.6)]; heightKey = 'heightRelief';
-    if (Math.abs(shift - (reliefShift ?? Infinity)) < 1.5) shift = reliefShift; else reliefShift = shift; // relief detail changes with zoom
+    for (const p of l.samples) {
+      const e = map.queryTerrainElevation(p.lngLat);
+      if (e !== null && (complete || Math.abs(e + base) > 1e-6)) diffs.push(e + base - p.low); // where the relief is still missing MapLibre says 0
+    }
+    if (diffs.length > l.samples.length / 3) {
+      diffs.sort((a, b) => a - b);
+      const shift = diffs[Math.floor((diffs.length - 1) * 0.6)];
+      if (Math.abs(shift - (l.relief ?? Infinity)) >= 1.5) l.relief = shift; // the detail of the relief changes with the zoom
+    }
+    l.natural = l.relief ?? -l.ground; // on the flat map until the relief arrives
   }
-  heightShift = shift;
-  if (Math.abs(shift + lift - model.offset) > 0.01) model.setOffset(shift + lift);
+  const ready = list.filter(l => l.natural !== null), bigger = (a, b) => a.area - b.area || layers.indexOf(b) - layers.indexOf(a);
+  for (const l of ready) {
+    let ref = l, next;
+    while ((next = ready.filter(o => bigger(o, ref) > 0 && overlap(o.bounds, ref.bounds)).sort(bigger).pop())) ref = next;
+    l.shift = Math.abs(ref.natural - l.natural) < SAME_PLACE ? ref.natural : l.natural;
+    if (Math.abs(l.shift + l.lift - l.model.offset) > 0.01) l.model.setOffset(l.shift + l.lift);
+  }
   showHeight();
 }
-const showHeight = () => { $('heightInfo').textContent = t(heightKey, { m: (heightShift > 0 ? '+' : '') + num(heightShift) }); };
 
 let footprintTimer = 0, footprintRuns = 0;
-function footprintChanged() {
+function footprintChanged(layer) {
+  layer.dirty = true;
   if (footprintTimer) return;
   footprintTimer = setTimeout(() => {
     footprintTimer = 0; footprintRuns++;
-    if (!model) return;
-    ground ??= model.footprint.ground();
-    footprint = model.footprint.snapshot(); samples = model.footprint.samples();
-    setHidden(map, prefs.hide, footprint); updateHeight();
+    for (const l of slpks()) if (l.dirty) {
+      l.dirty = false; l.ground ??= l.model.footprint.ground();
+      l.footprint = l.model.footprint.snapshot(); l.samples = l.model.footprint.samples(); l.area = l.model.footprint.size();
+    }
+    updateHidden(); updateHeight();
   }, footprintRuns ? 1500 : 150);
 }
 
-// ---- opening ----
-function fail(e) {
+// ---- messages ----
+let opening = ''; // text of the file that is being opened
+function addError(name, text) { const p = el('p', 'bad', (name ? name + ': ' : '') + text); $('errors').append(p); }
+function explain(e) {
   const m = e?.message || String(e);
   const texts = { LAYER_TYPE: () => t('errType', { type: e.type }), CRS: () => t('errCrs', { crs: e.crs }), EXTENT: () => t('errExtent'), NOT_SLPK: () => t('errNotSlpk'), URL: () => t('errUrl', { msg: m }), URL_BAD: () => t('errUrlBad'), FOLDER: () => t('errFolder') };
-  setStatus('bad', texts[e?.code]?.() ?? (m === 'NOT_ZIP' ? t('errNotZip') : t('errAny', { msg: m })));
+  const own = { NOT_ZIP: 'errNotZip', SHP_BAD: 'errShpBad', SHP_EMPTY: 'errShpEmpty', SHP_MULTIPATCH: 'errShpMultipatch', SHP_MISSING: 'errShpMissing', SHP_BIG: 'errShpBig', FILE_TYPE: 'errFileType', ZIP_EMPTY: 'errZipEmpty' };
+  return texts[e?.code]?.() ?? (own[e?.code || m] ? t(own[e?.code || m]) : t('errAny', { msg: m }));
 }
-function setStatus(kind, text) { const s = $('status'); s.replaceChildren(); if (text) { const e = document.createElement('span'); e.className = kind; e.textContent = text; s.append(e); } }
-
-function closeModel() {
-  if (model && map.getLayer(model.id)) map.removeLayer(model.id);
-  model = footprint = ground = hit = current = reliefShift = null; samples = []; lift = 0; $('lift').value = $('liftValue').value = 0;
-  clearTimeout(footprintTimer); footprintTimer = footprintRuns = 0;
-  setHidden(map, prefs.hide, null); showDetails(null);
-  for (const id of ['facts', 'fit', 'export', 'sublayers']) $(id).classList.add('hidden');
-  $('heightInfo').textContent = '';
+function showStatus() {
+  const list = slpks().filter(l => l.visible), stats = list.map(l => l.model.stats()), sum = k => stats.reduce((s, x) => s + (x[k] || 0), 0), errors = sum('errors');
+  const [kind, text] = opening ? ['', opening] : sum('busy') ? ['', t('loading')] : stats.some(s => s.limited) ? ['warn', t('limited')]
+    : errors ? ['bad', list.some(l => l.errors.has('DRACO')) ? t('errDraco') : t('errParts', { n: errors })] : layers.length ? ['ok', t('ready')] : ['', ''];
+  $('status').replaceChildren(...(text ? [el('span', kind, text)] : []));
+  const rows = [['objects', num(sum('features'))], ['triangles', num(sum('triangles'))], ['memory', size(graphicsMemory())]];
+  $('facts').replaceChildren(...rows.flatMap(([k, v]) => [el('dt', '', t(k)), el('dd', '', v)]));
+  $('facts').classList.toggle('hidden', !!page || !slpks().length);
 }
 
-/** getResources returns an SlpkArchive or another object with the same methods. */
-async function open(name, getResources) {
-  const seq = ++openSeq;
-  setStatus('', t('opening', { name }));
-  try {
-    const resources = await getResources();
-    const { root, layers } = await openLayers(resources), list = [];
-    for (const layer of layers) {
-      await layer.loadNode(layer.rootId);
-      list.push({ layer, crs: await resolveCrs(layer.json.spatialReference || root.spatialReference, layer.json.store?.vertexCRS) });
+// ---- layers ----
+/** saved: settings of a layer in an exported page. */
+async function addSlpk(name, open, saved = {}) {
+  const archive = await open(), { root, layers: parts } = await openLayers(archive), list = [];
+  for (const layer of parts) {
+    await layer.loadNode(layer.rootId);
+    list.push({ layer, crs: await resolveCrs(layer.json.spatialReference || root.spatialReference, layer.json.store?.vertexCRS) });
+  }
+  await mapReady;
+  const layer = { kind: 'slpk', name, visible: saved.visible ?? true, archive, root, errors: new Set(), footprint: null, ground: null, area: 0, samples: [], natural: null, shift: null, lift: saved.lift || 0,
+    info: () => ['SLPK', 'EPSG:' + list[0].crs.code, archive.source && size(archive.source.size)] };
+  layer.model = new ModelLayer(list, root, {
+    workerUrl, onFootprint: () => footprintChanged(layer), onStats: showStatus,
+    onError: e => { layer.errors.add(e.code || e.message); console.warn('SLPK part:', e); },
+  });
+  layer.bounds = layer.model.bounds; layer.model.setEnabled(layer.visible);
+  for (const l of layer.model.layers) l.visible = saved.parts?.[l.layer.prefix] ?? l.visible;
+  layers.push(layer); map.addLayer(layer.model, BEFORE_3D);
+  return layer;
+}
+
+async function addShape(name, read, saved = {}, epsg = 0) {
+  let data;
+  try { data = saved.data || await readShapefile(await read(), { epsg, onProgress: p => { opening = t('opening', { name }) + ' ' + Math.round(p * 100) + ' %'; showStatus(); } }); }
+  catch (e) {
+    if (e.code !== 'SHP_NO_PRJ' && !(e.code === 'CRS' && !epsg)) throw e;
+    const layer = { kind: 'crs', name, visible: true, read }; layers.push(layer); return layer;
+  }
+  await mapReady;
+  const shape = new ShapeLayer(data, saved.color || COLORS[colorCount++ % COLORS.length]);
+  const layer = { kind: 'shp', name, visible: saved.visible ?? true, shape, data, bounds: shape.bounds,
+    info: () => ['SHP', t('count_' + data.kind, { n: num(data.features.length) }), data.crs && (data.crs.label || 'EPSG:' + data.crs.code), data.guessed && t('shpGuessed'), data.noTable && t('shpNoTable')] };
+  shape.enabled = layer.visible; layers.push(layer); shape.addTo(map);
+  return layer;
+}
+
+/** Opens one after another: items as returned by sortFiles(). */
+let queue = Promise.resolve();
+function addAll(items) {
+  return queue = queue.then(async () => {
+    const list = await items, added = [], first = !layers.some(l => l.bounds);
+    for (const item of list) {
+      opening = t('opening', { name: item.name }); showStatus();
+      try {
+        if (item.kind === 'error') throw item.error;
+        added.push(item.kind === 'slpk' ? await addSlpk(item.name, item.open, item.saved) : await addShape(item.name, item.read, item.saved));
+      } catch (e) { console.error(e); addError(item.name, explain(e)); }
+      renderLayers();
     }
-    await mapReady;
-    if (seq !== openSeq) return;
-    const errors = new Set();
-    const next = new ModelLayer(list, root, {
-      workerUrl, onFootprint: footprintChanged, onStats: showStats,
-      onError: e => { errors.add(e.code || e.message); console.warn('SLPK part:', e); },
-    });
-    closeModel();
-    model = next; current = { name, crs: list[0].crs, size: resources.source?.size, errors, archive: resources, root };
-    map.addLayer(model);
-    $('title').textContent = name; $('empty').classList.add('hidden'); $('fit').classList.remove('hidden');
-    $('export').classList.toggle('hidden', !!page || !resources.entries);
-    for (const l of model.layers) l.visible = page?.view?.layers?.[l.layer.prefix] ?? l.visible;
-    showSublayers();
-    if (page?.view) { map.jumpTo(page.view.camera); $('lift').value = $('liftValue').value = lift = page.view.lift; } else fit(false);
-  } catch (e) { if (seq === openSeq) { console.error(e); fail(e); } }
+    opening = ''; showStatus(); updateHidden();
+    const placed = added.filter(l => l.bounds), v = map.getBounds(), view = [v.getSouthWest().toArray(), v.getNorthEast().toArray()];
+    if (first && page?.camera) map.jumpTo(page.camera);
+    else if (placed.length && (first || !placed.some(l => overlap(l.bounds, view)))) { // stays where it is if the new layer can be seen
+      const models = placed.filter(l => l.kind === 'slpk'); fit(models.length ? models : placed, !first); // shapefiles usually cover much more ground
+    }
+  }).catch(e => { console.error(e); opening = ''; addError('', explain(e)); showStatus(); });
 }
-const openFile = file => open(file.name, () => new SlpkArchive(new BlobSource(file)).open());
+const addFiles = files => { $('errors').replaceChildren(); if (files.length) addAll(sortFiles([...files])); };
 
-function openAddress(address, title) {
+function removeLayer(layer) {
+  if (current?.owner === layer) closeDetails();
+  if (layer.kind === 'slpk') map.removeLayer(layer.model.id);
+  if (layer.kind === 'shp') layer.shape.remove();
+  layers.splice(layers.indexOf(layer), 1);
+  renderLayers(); updateHidden(); updateHeight(); showStatus();
+}
+function setVisible(layer, on) {
+  layer.visible = on;
+  if (!on && current?.owner === layer) closeDetails();
+  if (layer.kind === 'slpk') { layer.model.setEnabled(on); updateHidden(); showStatus(); } else layer.shape.setEnabled(on);
+}
+
+/** Opens addresses: an .slpk, or a .zip with shapefiles. */
+async function fromAddress(address, name) {
   let url;
   try { url = new URL(address, location.href); } catch { /* handled below */ }
-  if (!url || !/^https?:$/.test(url.protocol)) return fail({ code: 'URL_BAD' });
-  let name = url.pathname.split('/').pop() || 'SLPK';
+  name ||= url?.pathname.split('/').pop() || 'SLPK';
   try { name = decodeURIComponent(name); } catch { /* keep as it is */ }
-  return open(title || name, async () => {
-    let source;
-    try { source = await openUrl(url.href, (got, total) => setStatus('', t('downloading', { p: total ? Math.round(got / total * 100) + ' %' : size(got) }))); }
+  if (!url || !/^https?:$/.test(url.protocol)) return [{ kind: 'error', name: address, error: { code: 'URL_BAD' } }];
+  const source = async () => {
+    try { return await openUrl(url.href, (got, total) => { opening = name + ': ' + t('downloading', { p: total ? Math.round(got / total * 100) + ' %' : size(got) }); showStatus(); }); }
     catch (e) { throw Object.assign(new Error(e.message), { code: 'URL' }); }
-    return new SlpkArchive(source).open();
-  });
+  };
+  if (!/\.zip$/i.test(url.pathname)) return [{ kind: 'slpk', name, open: async () => new SlpkArchive(await source()).open() }];
+  try { return await fromZip(await source(), name); } catch (error) { return [{ kind: 'error', name, error }]; }
 }
+const openAddresses = list => { $('errors').replaceChildren(); return addAll(Promise.all(list.map(a => fromAddress(a))).then(l => l.flat())); };
 
-function fit(animate = true) {
-  if (!model) return;
-  const camera = { ...map.cameraForBounds(model.bounds, { bearing: -20, padding: 40, maxZoom: 19 }), pitch: 55 };
+function fit(list, animate = true) {
+  const b = list.filter(l => l.bounds).map(l => l.bounds);
+  if (!b.length) return;
+  const lat = y => Math.max(-85, Math.min(85, y)), flat = list.every(l => l.kind !== 'slpk');
+  const all = [[Math.min(...b.map(x => x[0][0])), lat(Math.min(...b.map(x => x[0][1])))], [Math.max(...b.map(x => x[1][0])), lat(Math.max(...b.map(x => x[1][1])))]];
+  const camera = { ...map.cameraForBounds(all, { bearing: flat ? 0 : -20, padding: 40, maxZoom: flat ? 17 : 19 }), pitch: flat ? 0 : 55 };
   // jumpTo, not a zero-length animation: with relief on, that leaves MapLibre's camera stuck at height 0
   if (animate) map.easeTo({ ...camera, duration: 900 }); else map.jumpTo(camera);
 }
 
 // ---- panels ----
-function showStats(s) {
-  if (!current) return;
-  if (s.busy) setStatus('', t('loading'));
-  else if (s.limited) setStatus('warn', t('limited'));
-  else if (s.errors) setStatus('bad', current.errors.has('DRACO') ? t('errDraco') : t('errParts', { n: s.errors }));
-  else setStatus('ok', t('ready'));
-  const rows = [['objects', num(s.features)], ['triangles', num(s.triangles)], ['crs', 'EPSG:' + current.crs.code], current.size && ['size', size(current.size)], ['memory', size(s.bytes)]].filter(Boolean);
-  $('facts').replaceChildren(...rows.flatMap(([k, v]) => { const a = document.createElement('dt'), b = document.createElement('dd'); a.textContent = t(k); b.textContent = v; return [a, b]; }));
-  $('facts').classList.toggle('hidden', !!page);
+function button(className, text, title, onclick) { const b = el('button', className, text); b.type = 'button'; b.title = title; b.setAttribute('aria-label', title); b.onclick = onclick; return b; }
+function check(text, on, onchange) { const row = el('label', 'check'), box = el('input'); box.type = 'checkbox'; box.setAttribute('aria-label', text); box.checked = on; box.onchange = () => onchange(box.checked); row.append(box, el('span', '', text)); return row; }
+
+const folded = { SLPK: false, SHP: false };
+/** Foldable group with every layer of a type, and a box to turn them all on or off. */
+function layerGroup(type, list) {
+  const group = el('details', 'layer-group'), head = el('summary'), box = el('input'), ul = el('ul', 'layers'), own = list.filter(l => l.kind !== 'crs');
+  const on = own.filter(l => l.visible).length;
+  group.open = !folded[type]; group.ontoggle = () => { folded[type] = !group.open; };
+  box.type = 'checkbox'; box.checked = on > 0; box.indeterminate = on > 0 && on < own.length; box.disabled = !own.length; box.title = t('allOf', { type }); box.setAttribute('aria-label', box.title);
+  box.onclick = e => e.stopPropagation(); // does not fold the group
+  box.onchange = () => { for (const l of own) if (l.visible !== box.checked) setVisible(l, box.checked); renderLayers(); };
+  head.append(box, el('span', '', `${type} (${on === own.length ? list.length : on + '/' + list.length})`));
+  ul.append(...list.map(layerRow)); group.append(head, ul); return group;
+}
+function layerRow(l) {
+  const item = el('li', 'layer'), head = el('div', 'layer-head'), { name } = l;
+  if (l.kind === 'crs') head.append(el('span', 'layer-name', name));
+  else head.append(check(name, l.visible, on => { setVisible(l, on); renderLayers(); }));
+  item.classList.toggle('off', !l.visible);
+  if (l.kind === 'shp') { const c = el('input', 'swatch'); c.type = 'color'; c.value = l.shape.color; c.title = t('color'); c.setAttribute('aria-label', t('colorOf', { name })); c.oninput = () => l.shape.setColor(c.value); head.append(c); }
+  if (l.bounds) head.append(button('icon small', '⌖', t('zoomTo', { name }), () => fit([l])));
+  if (!page) head.append(button('icon small', '×', t('removeLayer', { name }), () => removeLayer(l)));
+  item.append(head);
+  if (l.kind === 'crs') item.append(askCrs(l));
+  else if (!page) item.append(el('div', 'layer-info', l.info().filter(Boolean).join(' · ')));
+  if (l.kind === 'slpk' && l.model.layers.length > 1) {
+    const box = el('div', 'sublayers');
+    box.append(...l.model.layers.map(s => check(s.layer.name, s.visible, on => { s.visible = on; l.model.repaint(); }))); item.append(box);
+  }
+  return item;
 }
 
-function showSublayers() {
-  $('sublayers').classList.toggle('hidden', model.layers.length < 2);
-  $('sublayerList').replaceChildren(...model.layers.map(l => {
-    const row = document.createElement('label'), box = document.createElement('input'), text = document.createElement('span');
-    row.className = 'check'; box.type = 'checkbox'; box.checked = l.visible; text.textContent = l.layer.name;
-    box.onchange = () => { l.visible = box.checked; model.repaint(); };
-    row.append(box, text); return row;
-  }));
+function renderLayers() {
+  const groups = [['SLPK', slpks()], ['SHP', layers.filter(l => l.kind !== 'slpk')]].filter(g => g[1].length);
+  const focus = document.activeElement?.closest('#layerList') && document.activeElement.getAttribute('aria-label');
+  $('layerList').replaceChildren(...groups.map(g => layerGroup(...g)));
+  if (focus) [...$('layerList').querySelectorAll('[aria-label]')].find(e => e.getAttribute('aria-label') === focus)?.focus(); // the list is made again
+  const models = slpks(), any = layers.some(l => l.bounds);
+  for (const [id, on] of [['layerList', layers.length], ['fit', any], ['export', any && !page], ['empty', !any], ['height', models.length], ['liftLayerRow', models.length > 1]]) $(id).classList.toggle('hidden', !on);
+  const old = $('liftLayer').selectedOptions[0]?.layer;
+  $('liftLayer').replaceChildren(...models.map(l => Object.assign(new Option(l.name), { layer: l, selected: l === old })));
+  showHeight();
 }
 
+/** Form for a shapefile that does not say its coordinate system. */
+function askCrs(l) {
+  const form = el('form', 'ask-crs'), input = el('input'), ok = el('button', 'btn', t('ok'));
+  input.type = 'text'; input.inputMode = 'numeric'; input.placeholder = '25830'; input.setAttribute('aria-label', 'EPSG'); input.maxLength = 6; ok.type = 'submit';
+  form.append(el('p', 'hint', t('shpAskCrs')), el('span', '', 'EPSG:'), input, ok);
+  form.onsubmit = async e => {
+    e.preventDefault(); const epsg = +input.value.trim(); $('errors').replaceChildren();
+    if (!epsg) return input.focus();
+    ok.disabled = true;
+    try {
+      const added = await addShape(l.name, l.read, {}, epsg); // added at the end: it takes the place of the waiting one
+      layers.splice(layers.indexOf(added), 1); layers.splice(layers.indexOf(l), 1, added); fit([added]);
+    } catch (err) { console.error(err); addError(l.name, explain(err)); }
+    opening = ''; renderLayers(); showStatus();
+  };
+  return form;
+}
+
+const liftTarget = () => $('liftLayer').selectedOptions[0]?.layer;
+function showHeight() {
+  const l = liftTarget();
+  $('heightInfo').textContent = l && l.shift !== null ? t(map.getTerrain() && l.relief !== undefined ? 'heightRelief' : 'heightFlat', { m: (l.shift > 0 ? '+' : '') + num(l.shift) }) : '';
+  if (l && document.activeElement !== $('liftValue')) $('liftValue').value = l.lift;
+  if (l) $('lift').value = l.lift;
+}
+
+// ---- clicked object ----
+let current = null, clicks = 0;
+function closeDetails() { current?.select(false); current = null; showDetails(null); }
 async function onClick(e) {
-  const m = model;
-  if (!m) return;
-  const found = await m.pick(e.point);
-  if (model !== m) return;
-  m.select(found); hit = found;
-  if (!found) return showDetails(null);
-  const attributes = await found.layer.attributes(found.node, found.index);
-  if (hit === found) showDetails({ layer: found.layer, attributes });
+  const click = ++clicks, found = shapesAt(map, shapes().map(l => l.shape), e.point).map(h => {
+    const owner = shapes().find(l => l.shape === h.layer);
+    return owner && { owner, order: { point: 0, line: 2, polygon: 3 }[owner.data.kind], layerName: owner.name, index: h.index, attributes: owner.data.attributes(h.index), select: on => h.layer.select(on ? h.index : null) };
+  }).filter(Boolean);
+  const m = await pickModels(map, e.point), owner = m && slpks().find(l => l.model === m.model);
+  if (owner) {
+    const attributes = await m.layer.attributes(m.node, m.index);
+    found.push({ owner, order: 1, layerName: owner.name, attributes, popup: m.layer.json.popupInfo, select: on => owner.model.select(on ? m : null) });
+  }
+  if (click !== clicks) return;
+  const hits = found.filter(h => layers.includes(h.owner) && h.owner.visible).sort((a, b) => a.order - b.order);
+  if (hits.length) showHit(hits, 0); else closeDetails();
 }
-
-const isLink = v => { try { return new URL(v).protocol === 'https:'; } catch { return false; } };
-function link(href, text) { const a = document.createElement('a'); a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = text; return a; }
-
-/** All values are written as plain text: the content of an SLPK is not trusted. */
-let shownDetails = null;
-function showDetails(d) {
-  shownDetails = d; $('details').classList.toggle('hidden', !d);
-  const body = $('detailsBody'); body.replaceChildren();
-  if (!d) return;
-  const byName = new Map(d.attributes.map(a => [a.name, a])), popup = d.layer.json.popupInfo;
-  const title = String(popup?.title || '').replace(/\{([^}]+)\}/g, (_, k) => byName.get(k)?.value ?? '').trim();
-  $('detailsTitle').textContent = title || byName.get('NAME')?.value || byName.get('Name')?.value || t('details');
-  const info = new Map((popup?.fieldInfos || popup?.popupElements?.find(p => p.type === 'fields')?.fieldInfos || []).map(f => [f.fieldName, f]));
-  const shown = d.attributes.filter(a => info.get(a.name)?.visible !== false), label = a => info.get(a.name)?.label || a.alias;
-  const links = shown.filter(a => isLink(a.value));
-  if (links.length) {
-    const h = document.createElement('h3'), box = document.createElement('div');
-    h.textContent = t('links'); box.className = 'links'; box.append(...links.map(a => link(a.value, label(a)))); body.append(h, box);
-  }
-  const dl = document.createElement('dl'); dl.className = 'attrs'; let empty = 0;
-  for (const a of shown) {
-    if (a.value === null || a.value === '') { empty++; continue; }
-    if (isLink(a.value)) continue;
-    const row = document.createElement('div'), dt = document.createElement('dt'), dd = document.createElement('dd');
-    dt.textContent = label(a);
-    if (typeof a.value === 'number') dd.textContent = /OID|Integer/.test(a.type || '') ? String(a.value) : a.value.toLocaleString(getLang(), { maximumFractionDigits: 6 });
-    else dd.textContent = a.value;
-    row.append(dt, dd); dl.append(row);
-  }
-  body.append(dl);
-  const note = !dl.children.length && !links.length ? t('noData') : empty ? t('emptyFields', { n: empty }) : '';
-  if (note) { const p = document.createElement('p'); p.className = 'hint'; p.textContent = note; body.append(p); }
+function showHit(hits, i) {
+  current?.select(false); current = hits[i]; current.select(true);
+  showDetails(current, hits.map((h, k) => ({ k, text: `${titleOf(h)} (${h.layerName})`, open: () => showHit(hits, k) })).filter(o => o.k !== i));
 }
 
 // ---- controls ----
 function fillTexts() {
   setLang(prefs.lang);
   $('base').replaceChildren(...bases.map(b => new Option(t(b), b, false, b === prefs.base)));
-  if (model) { showStats(model.stats()); if (ground !== null) showHeight(); }
-  if (shownDetails) showDetails(shownDetails);
+  renderLayers(); showStatus(); refreshDetails();
 }
 $('lang').value = prefs.lang; $('buildings').checked = prefs.buildings; $('terrain').checked = prefs.terrain; $('hide').value = prefs.hide;
 $('lang').onchange = e => { prefs.lang = e.target.value; save(); fillTexts(); };
 $('base').onchange = e => { prefs.base = e.target.value; save(); mapReady.then(() => setBase(map, prefs.base)); };
 $('buildings').onchange = e => { prefs.buildings = e.target.checked; save(); mapReady.then(() => setBuildings(map, prefs.buildings)); };
-$('terrain').onchange = e => { prefs.terrain = e.target.checked; save(); mapReady.then(() => { setTerrain(map, prefs.terrain); updateHeight(); }); };
-$('hide').onchange = e => { prefs.hide = e.target.value; save(); mapReady.then(() => setHidden(map, prefs.hide, footprint)); };
-const onLift = e => { lift = Number.isFinite(+e.target.value) ? +e.target.value : 0; $('lift').value = lift; if (e.target.id === 'lift') $('liftValue').value = lift; updateHeight(); };
+$('terrain').onchange = e => { prefs.terrain = e.target.checked; save(); mapReady.then(applyTerrain); };
+$('hide').onchange = e => { prefs.hide = e.target.value; save(); mapReady.then(updateHidden); };
+$('liftLayer').onchange = showHeight;
+const onLift = e => {
+  const l = liftTarget(); if (!l) return;
+  l.lift = Number.isFinite(+e.target.value) ? +e.target.value : 0; $('lift').value = l.lift; if (e.target.id === 'lift') $('liftValue').value = l.lift;
+  if (l.shift !== null) l.model.setOffset(l.shift + l.lift);
+};
 $('lift').oninput = onLift; $('liftValue').oninput = onLift;
-$('fit').onclick = () => fit();
-$('detailsClose').onclick = () => { model?.select(null); hit = null; showDetails(null); };
-$('file').onchange = e => { const f = e.target.files[0]; if (f) openFile(f); e.target.value = ''; };
+$('fit').onclick = () => fit(layers.filter(l => l.visible && l.bounds).length ? layers.filter(l => l.visible) : layers);
+$('detailsClose').onclick = closeDetails;
+$('file').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
 const stage = document.querySelector('.stage');
 const over = on => { stage.classList.toggle('over', on); $('drop').classList.toggle('over', on); };
 if (!page) addEventListener('dragover', e => { e.preventDefault(); over(true); });
 addEventListener('dragleave', e => { if (!e.relatedTarget) over(false); });
-if (!page) addEventListener('drop', e => { e.preventDefault(); over(false); const f = e.dataTransfer.files[0]; if (f) openFile(f); });
+if (!page) addEventListener('drop', e => { e.preventDefault(); over(false); addFiles(e.dataTransfer.files); });
 
 $('version').textContent = VERSION;
-$('sample').onclick = () => openAddress('samples/madrid-sample.slpk');
+$('sample').onclick = () => openAddresses(['samples/madrid-sample.slpk', 'samples/madrid-barrios.zip']);
 $('about').onclick = () => $('aboutDlg').showModal();
-setupExport(() => model && {
-  name: current.name, archive: current.archive, root: current.root, layers: model.layers.map(l => l.layer),
+setupExport(() => ({
   settings: { base: prefs.base, buildings: prefs.buildings, terrain: prefs.terrain, hide: prefs.hide },
-  view: { camera: { center: map.getCenter().toArray(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() }, lift, layers: Object.fromEntries(model.layers.map(l => [l.layer.prefix, l.visible])) },
-});
+  camera: { center: map.getCenter().toArray(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() },
+  layers: layers.filter(l => l.kind === 'shp' || (l.kind === 'slpk' && l.archive.entries)).map(l => l.kind === 'shp'
+    ? { kind: 'shp', name: l.name, data: l.data, fields: l.data.fields, bytes: l.data.features.length * 200, saved: { visible: l.visible, color: l.shape.color } }
+    : { kind: 'slpk', name: l.name, archive: l.archive, root: l.root, parts: l.model.layers.map(p => p.layer), fields: l.model.layers.flatMap(p => p.layer.fields), bytes: l.archive.source.size,
+      saved: { visible: l.visible, lift: l.lift, parts: Object.fromEntries(l.model.layers.map(p => [p.layer.prefix, p.visible])) } }),
+}));
 
 // In the packaged viewer the worker is inside the page
 const workerSource = $('worker-source')?.textContent;
 const workerUrl = workerSource ? URL.createObjectURL(new Blob([$('proj4-source').textContent, '\n', workerSource], { type: 'text/javascript' })) : undefined;
 
-fillTexts();
+setLang(prefs.lang);
 const mapReady = startMap();
 mapReady.catch(() => {});
-const param = new URLSearchParams(location.search).get('slpk');
-if (page) {
-  document.title = $('title').textContent = page.title; $('drop').classList.add('hidden'); $('sample').classList.add('hidden'); document.querySelector('.privacy').classList.add('hidden');
-  if (!page.src) open(page.title, () => new SlpkArchive(new BlobSource(readEmbedded())).open());
-  else if (local) fail({ code: 'FOLDER' });
-  else openAddress(page.src, page.title);
-} else if (param) openAddress(param);
+fillTexts();
+const query = new URLSearchParams(location.search), addresses = [...query.getAll('slpk'), ...query.getAll('shp')];
+if (page) openPage(); else if (addresses.length) openAddresses(addresses);
+
+/** Exported page: the layers are inside the page or next to it. */
+function openPage() {
+  document.title = $('title').textContent = page.title;
+  for (const e of [$('drop'), $('sample'), document.querySelector('.privacy')]) e.classList.add('hidden');
+  if (local && page.layers.some(l => l.src)) return addError('', explain({ code: 'FOLDER' }));
+  const geojson = async get => { let b = await get(); if (isGzip(b)) b = await inflate(b, 'gzip'); return fromGeoJson(JSON.parse(new TextDecoder().decode(b))); };
+  const next = async l => { const r = await fetch(l.src); if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { code: 'URL' }); return r.arrayBuffer(); };
+  return addAll(Promise.all(page.layers.map(async (l, i) => {
+    if (l.kind === 'slpk') return l.src ? (await fromAddress(l.src, l.name)).map(x => ({ ...x, saved: l.saved })) : { kind: 'slpk', name: l.name, saved: l.saved, open: () => new SlpkArchive(new BlobSource(readEmbedded(i))).open() };
+    try { return { kind: 'shp', name: l.name, saved: { ...l.saved, data: await geojson(() => l.src ? next(l) : readEmbedded(i).arrayBuffer()) } }; }
+    catch (error) { return { kind: 'error', name: l.name, error }; }
+  })).then(l => l.flat()));
+}
 
 /** For tests from the browser console only. */
-export const debug = { get map() { return map; }, get model() { return model; }, get footprint() { return footprint; }, get ground() { return ground; }, open, openAddress };
+export const debug = { get map() { return map; }, layers, get model() { return slpks()[0]?.model; }, addAll, addFiles, openAddresses, setVisible, removeLayer, open: (name, open) => addAll([{ kind: 'slpk', name, open }]) };

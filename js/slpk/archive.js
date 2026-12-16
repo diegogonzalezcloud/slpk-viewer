@@ -102,7 +102,7 @@ export class SlpkArchive {
           x += 4 + len;
         }
       }
-      this.entries.set(name.replace(/\\/g, '/').replace(/^\.?\//, ''), { at, csize, method, nameLen, crc });
+      this.entries.set(name.replace(/\\/g, '/').replace(/^\.?\//, ''), { at, csize, usize, method, nameLen, crc });
       o += 46 + nameLen + extraLen + commentLen;
     }
     return this;
