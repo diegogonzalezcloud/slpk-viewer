@@ -1,0 +1,6 @@
+* text=auto
+*.cmd text eol=crlf
+vendor/** -text
+packaged/** -text
+examples/** -text
+*.slpk binary

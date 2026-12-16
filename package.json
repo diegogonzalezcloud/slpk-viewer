@@ -1,0 +1,16 @@
+{
+  "name": "slpk-viewer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Esri SLPK scene layers on a map, in the browser",
+  "license": "MIT",
+  "scripts": {
+    "start": "node tools/serve.mjs",
+    "build": "node tools/build.mjs",
+    "check": "node tools/build.mjs --check"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-PlJf2UI6v6TEodchhzfNw+gs/QSOVQzP6WLA9H2Opoc='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' data: blob: https:; worker-src 'self' blob:; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="description" content="View Esri SLPK scene layers on a map in your browser, and export them to a web page.">
+<title>SLPK Viewer</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css">
+<link rel="stylesheet" href="css/app.css">
+<script type="importmap">{ "imports": { "three": "./vendor/three/build/three.module.js" } }</script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo" aria-hidden="true">◈</span> <span id="title">SLPK Viewer</span></div>
+  <div class="topbar-right"><span class="privacy" data-t="tagline"></span>
+    <button type="button" class="linkbtn" id="about" data-t="about"></button>
+    <select id="lang" aria-label="Language"><option value="en">EN</option><option value="es">ES</option></select></div>
+</header>
+<main class="layout">
+  <aside class="sidebar">
+    <section class="step">
+      <h2 data-t="model"></h2>
+      <label class="drop" id="drop"><input type="file" id="file" accept=".slpk" class="visually-hidden"><span data-t="drop"></span></label>
+      <button type="button" class="linkbtn sample" id="sample" data-t="sample"></button>
+      <div class="status" id="status" role="status"></div>
+      <dl class="facts hidden" id="facts"></dl>
+      <div id="sublayers" class="hidden"><h3 data-t="sublayers"></h3><div class="fields" id="sublayerList"></div></div>
+      <button class="btn ghost wide hidden" id="fit" data-t="fit"></button>
+      <button class="btn wide hidden" id="export" data-t="export"></button>
+    </section>
+    <section class="step">
+      <h2 data-t="base"></h2>
+      <label class="stack"><span data-t="base2d"></span><select id="base" class="full"></select></label>
+      <label class="check"><input type="checkbox" id="buildings"><span data-t="buildings"></span></label>
+      <label class="check"><input type="checkbox" id="terrain"><span data-t="terrain"></span></label>
+      <label class="stack"><span data-t="hide"></span><select id="hide" class="full">
+        <option value="none" data-t="hideNone"></option><option value="2d" data-t="hide2d"></option><option value="3d" data-t="hide3d"></option><option value="both" data-t="hideBoth"></option></select></label>
+    </section>
+    <section class="step">
+      <h2 data-t="height"></h2>
+      <p class="hint" id="heightInfo"></p>
+      <label class="stack" for="liftValue"><span data-t="adjust"></span></label>
+      <div class="row"><input type="range" id="lift" min="-50" max="50" step="0.5" value="0" aria-hidden="true" tabindex="-1"><input type="number" id="liftValue" step="0.5" value="0"></div>
+    </section>
+  </aside>
+  <div class="stage"><div id="map"></div><div class="empty" id="empty" data-t="empty">…</div></div>
+  <aside class="details hidden" id="details">
+    <div class="details-head"><h2 id="detailsTitle"></h2><button class="icon" id="detailsClose" aria-label="Close">×</button></div>
+    <div id="detailsBody"></div>
+  </aside>
+</main>
+<dialog id="exportDlg" class="dialog" aria-labelledby="exHead">
+  <h2 id="exHead" data-t="exHead"></h2>
+  <label class="stack"><span data-t="exTitle"></span><input type="text" id="exTitle" maxlength="120"></label>
+  <fieldset><legend data-t="exFormat"></legend>
+    <label class="check"><input type="radio" name="exFormat" value="html" checked><span data-t="exHtml"></span></label>
+    <p class="hint hidden" id="exHtmlMax"></p>
+    <label class="check"><input type="radio" name="exFormat" value="folder"><span data-t="exFolder"></span></label>
+    <p class="hint" id="exFormatInfo"></p></fieldset>
+  <label class="check"><input type="checkbox" id="exView" checked><span data-t="exView"></span></label>
+  <fieldset><legend data-t="exData"></legend>
+    <p class="hint"><span data-t="exDataInfo"></span> <button type="button" class="linkbtn" id="exAll" data-t="all"></button> · <button type="button" class="linkbtn" id="exNone" data-t="noneOf"></button></p>
+    <div class="fields" id="exFields"></div>
+    <label class="check"><input type="checkbox" id="exColors" checked><span data-t="exColors"></span></label></fieldset>
+  <p class="warning" data-t="exWarning"></p>
+  <div class="status" id="exStatus" role="status"></div>
+  <div class="actions"><button type="button" class="btn ghost" id="exCancel" data-t="close"></button><button type="button" class="btn" id="exGo" data-t="exGo"></button></div>
+</dialog>
+<dialog id="aboutDlg" class="dialog" aria-labelledby="aboutHead">
+  <h2 id="aboutHead">SLPK Viewer <small id="version"></small></h2>
+  <p data-t="aboutWhat"></p>
+  <p><span data-t="aboutBy"></span> <a href="https://www.linkedin.com/in/diegogonzalezpascual/" target="_blank" rel="noopener noreferrer">Diego González Pascual</a> <span data-t="aboutWith"></span> <a href="https://github.com/diegogonzalezcloud/slpk-viewer" target="_blank" rel="noopener noreferrer" data-t="aboutCode"></a></p>
+  <p><span data-t="aboutSpec"></span> <a href="https://github.com/Esri/i3s-spec" target="_blank" rel="noopener noreferrer" data-t="aboutSpecLink"></a></p>
+  <p><strong data-t="aboutPrivacy"></strong><br><span data-t="aboutPrivacyText"></span></p>
+  <p><strong data-t="aboutLicences"></strong><br><span data-t="aboutLicencesText"></span></p>
+  <p class="disclaimer" data-t="aboutAsIs"></p>
+  <form method="dialog" class="actions"><button class="btn" data-t="close"></button></form>
+</dialog>
+<script src="vendor/misc/proj4.js"></script>
+<script src="vendor/maplibre/maplibre-gl.js"></script>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
