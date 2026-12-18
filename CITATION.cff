@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "SLPK Viewer"
+abstract: "Browser-based viewer for Esri SLPK (I3S) scene layer packages and shapefiles on a 2D and 3D map, with export to a shareable web page."
+authors:
+  - given-names: "Diego"
+    family-names: "González Pascual"
+repository-code: "https://github.com/diegogonzalezcloud/slpk-viewer"
+url: "https://diegogonzalezcloud.github.io/slpk-viewer/"
+license: MIT
+keywords:
+  - "SLPK"
+  - "I3S"
+  - "scene layer"
+  - "shapefile"
+  - "GIS"
+  - "3D map"
+  - "Esri"
