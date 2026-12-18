@@ -19,7 +19,7 @@ const worker = await build({ entryPoints: [path.join(root, 'js/worker/decode.js'
 const licences = [['three.js', 'vendor/three/LICENSE'], ['MapLibre GL JS', 'vendor/maplibre/license.txt'], ['proj4js', 'vendor/misc/proj4.LICENSE.md'], ['SLPK Viewer', 'LICENSE']].map(([n, f]) => `${n}\n${read(f)}`).join('\n\n');
 
 let html = read('index.html');
-html = html.replace(/<meta http-equiv="Content-Security-Policy"[^>]*>\n/, '').replace(/<script type="importmap">.*?<\/script>\n/s, '');
+html = html.replace(/<meta http-equiv="Content-Security-Policy"[^>]*>\n/, '').replace(/<!--SEO-->\n.*?<!--\/SEO-->\n/s, '').replace(/<script type="importmap">.*?<\/script>\n/s, '');
 html = replace(html, '<link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css">', `<style>${read('vendor/maplibre/maplibre-gl.css')}</style>`);
 html = replace(html, '<link rel="stylesheet" href="css/app.css">', `<style>${read('css/app.css')}</style>`);
 html = replace(html, '<script src="vendor/misc/proj4.js"></script>', `<!--VIEWER-DATA-->\n<script type="text/plain" id="licences">${inline(licences)}</script>\n<script id="proj4-source">${inline(read('vendor/misc/proj4.js'))}</script>\n<script type="text/plain" id="worker-source">${inline(worker.outputFiles[0].text)}</script>`);

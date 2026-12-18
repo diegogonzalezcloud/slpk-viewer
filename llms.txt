@@ -1,0 +1,29 @@
+# SLPK Viewer
+
+> Free, open-source web app that shows Esri scene layer packages (SLPK / I3S) and shapefiles (SHP) together on a 2D and 3D map, entirely in the browser, and exports them to a single shareable HTML page. No ArcGIS account, no server, nothing to install. MIT licence.
+
+- App: https://diegogonzalezcloud.github.io/slpk-viewer/
+- Source: https://github.com/diegogonzalezcloud/slpk-viewer
+- Author: Diego González Pascual. Not an official Esri or Autodesk product.
+
+## What it reads
+
+- SLPK (I3S 1.6 and 1.7): 3D object, integrated mesh and building scene layers, with attributes, JPG/PNG textures and levels of detail. Not supported: point and point cloud layers, Draco-only geometry.
+- Shapefiles: points, lines and polygons (also Z/M), as .shp + .dbf + .prj (+ .cpg) or a .zip, up to 400 MB. MultiPatch is not supported. Without a .prj it asks for the EPSG code.
+
+## Use it
+
+- Drop files on the page, or open with URL parameters: ?slpk=url&shp=url (the server must allow CORS and HTTP Range requests).
+- Sample: https://diegogonzalezcloud.github.io/slpk-viewer/?slpk=samples/madrid-sample.slpk
+- Click any object to see its attributes; choose the base map and hide the buildings under the models.
+- Export to one HTML file (up to 250 MB, best under 50 MB) or to a folder/ZIP for web hosting. Example: https://diegogonzalezcloud.github.io/slpk-viewer/examples/madrid.html
+- Run locally: node tools/serve.mjs, then http://localhost:8790
+
+## Related
+
+- Create SLPK files from IFC (BIM) models in the browser: https://diegogonzalezcloud.github.io/ifc-2-SLPK/ (https://github.com/diegogonzalezcloud/ifc-2-SLPK)
+- I3S / SLPK specification: https://github.com/Esri/i3s-spec
+
+## Privacy and limits
+
+Files stay in the browser; base map services only receive the area being viewed. No analytics, no cookies. Attribute-driven styles from the SLPK are not applied.
